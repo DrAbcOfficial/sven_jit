@@ -8,9 +8,9 @@
 #include <cstdint>
 #include <cstring>
 
-#ifdef SVEN_JIT_METAMOD_P
 #include "integration/module_scan.hpp"
-#else
+
+#ifndef SVEN_JIT_METAMOD_P
 // Defined by plugin_api.cpp; metamod-svencoop exposes the metahook-style
 // extension APIs through this table (see mutil.h).
 extern mutil_funcs_t* gpMetaUtilFuncs;
@@ -29,6 +29,47 @@ using RequestContextTailFn = asIScriptContext* (*)(void*, asIScriptEngine*);
 // '*' (0x2A) is the wildcard byte of both FindPattern and the metamod-svencoop
 // pfnSearchPattern.
 constexpr std::uint8_t kPatternWildcard = 0x2A;
+
+// Range-limited scan over the module view. metamod 5:18 removed
+// pfnSearchPattern, so keep the same "scan from here for this many bytes"
+// shape on top of the shared module view.
+std::uint8_t* ScanRange(
+    const ModuleView& module,
+    const std::uint8_t* start,
+    std::size_t length,
+    const std::uint8_t* pattern,
+    std::size_t patternSize)
+{
+    const auto cursor = reinterpret_cast<std::uintptr_t>(start);
+    for (const MemoryRange& range : module.executableRanges)
+    {
+        const auto begin = reinterpret_cast<std::uintptr_t>(range.begin);
+        const auto end = begin + range.size;
+        if (cursor < begin || cursor >= end)
+        {
+            continue;
+        }
+        std::size_t available = static_cast<std::size_t>(end - cursor);
+        if (length < available)
+        {
+            available = length;
+        }
+        if (available < patternSize)
+        {
+            return nullptr;
+        }
+        for (std::size_t offset = 0; offset + patternSize <= available; ++offset)
+        {
+            auto* candidate = const_cast<std::uint8_t*>(start + offset);
+            if (MatchesPattern(candidate, pattern, patternSize))
+            {
+                return candidate;
+            }
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
 
 char g_lineCallbackName[] = "as_line_callback";
 char g_lineCallbackDefault[] = "0";
@@ -313,9 +354,8 @@ void DisconnectPatchBackend() noexcept {
 // through pfnInlineHook instead of patching game code by hand.
 const char* ConnectPatchBackend(const void*) noexcept {
     auto* mutil = gpMetaUtilFuncs;
-    if (!mutil || !mutil->pfnGetGameDllBase || !mutil->pfnSearchPattern ||
-        !mutil->pfnInlineHook || !mutil->pfnUnHook ||
-        !mutil->pfnIsAddressInModuleRange) {
+    if (!mutil || !mutil->pfnGetGameDllBase || !mutil->pfnInlineHook ||
+        !mutil->pfnUnHook) {
         return "metamod-svencoop hook API is unavailable for the line-callback patch";
     }
 
@@ -324,15 +364,15 @@ const char* ConnectPatchBackend(const void*) noexcept {
         return "failed to get the GameDLL base for the line-callback patch";
     }
 
-    // Prefer the executable code range when the SDK provides it.
-    void* codeBase = imageBase;
-    std::size_t codeSize = 0;
-    if (mutil->pfnGetCodeBase && mutil->pfnGetCodeSize) {
-        codeBase = mutil->pfnGetCodeBase(imageBase);
-        codeSize = mutil->pfnGetCodeSize(imageBase);
-    } else if (mutil->pfnGetImageSize) {
-        codeSize = mutil->pfnGetImageSize(imageBase);
+    // metamod 5:18 removed pfnGetCodeBase/pfnGetCodeSize/pfnGetImageSize,
+    // pfnSearchPattern and pfnIsAddressInModuleRange. Use the local module
+    // view for both the code range and the address checks.
+    ModuleView module;
+    if (!BuildModuleView(imageBase, module)) {
+        return "failed to map the GameDLL executable ranges for the line-callback patch";
     }
+    void* codeBase = module.executableRanges.front().begin;
+    std::size_t codeSize = module.executableRanges.front().size;
 
     RegisterCvar();
 
@@ -341,11 +381,12 @@ const char* ConnectPatchBackend(const void*) noexcept {
         return "failed to get the GameDLL code range for the line-callback patch";
     }
 
-    auto* match = static_cast<std::uint8_t*>(mutil->pfnSearchPattern(
-        codeBase,
+    auto* match = ScanRange(
+        module,
+        static_cast<const std::uint8_t*>(codeBase),
         codeSize,
-        reinterpret_cast<const char*>(kSetContextCallbacksSignature),
-        sizeof(kSetContextCallbacksSignature)));
+        kSetContextCallbacksSignature,
+        sizeof(kSetContextCallbacksSignature));
     if (!match) {
         return "failed to locate the AngelScript context callback registration";
     }
@@ -353,10 +394,11 @@ const char* ConnectPatchBackend(const void*) noexcept {
     const std::size_t remaining = codeSize -
         static_cast<std::size_t>(match + 1 - static_cast<const std::uint8_t*>(codeBase));
     if (remaining >= sizeof(kSetContextCallbacksSignature) &&
-        mutil->pfnSearchPattern(
+        ScanRange(
+            module,
             match + 1,
             remaining,
-            reinterpret_cast<const char*>(kSetContextCallbacksSignature),
+            kSetContextCallbacksSignature,
             sizeof(kSetContextCallbacksSignature))) {
         return "ambiguous AngelScript context callback registration";
     }
@@ -364,10 +406,8 @@ const char* ConnectPatchBackend(const void*) noexcept {
     std::uint32_t requestAddress = 0;
     std::uint32_t returnAddress = 0;
     if (!ResolveCallbackOperands(match, requestAddress, returnAddress) ||
-        !mutil->pfnIsAddressInModuleRange(
-            reinterpret_cast<void*>(requestAddress), imageBase) ||
-        !mutil->pfnIsAddressInModuleRange(
-            reinterpret_cast<void*>(returnAddress), imageBase)) {
+        !module.ContainsExecutable(reinterpret_cast<void*>(requestAddress)) ||
+        !module.ContainsExecutable(reinterpret_cast<void*>(returnAddress))) {
         return "unexpected AngelScript context callback registration layout";
     }
 
@@ -382,18 +422,19 @@ const char* ConnectPatchBackend(const void*) noexcept {
     auto* cursor = static_cast<std::uint8_t*>(codeBase);
     std::size_t remaining = codeSize;
     while (remaining >= sizeof(kRequestContextWrapperSignature)) {
-        auto* match = static_cast<std::uint8_t*>(mutil->pfnSearchPattern(
+        auto* match = ScanRange(
+            module,
             cursor,
             remaining,
-            reinterpret_cast<const char*>(kRequestContextWrapperSignature),
-            sizeof(kRequestContextWrapperSignature)));
+            kRequestContextWrapperSignature,
+            sizeof(kRequestContextWrapperSignature));
         if (!match) {
             break;
         }
 
         const auto displacement = ReadTailDisplacement(match);
         auto* tail = match + kWrapperTailTargetOffset + displacement;
-        if (mutil->pfnIsAddressInModuleRange(tail, imageBase)) {
+        if (module.ContainsExecutable(tail)) {
             const auto tailOffset = static_cast<std::size_t>(
                 tail - static_cast<const std::uint8_t*>(codeBase));
             if (tailOffset < codeSize &&

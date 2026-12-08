@@ -78,7 +78,8 @@ if(SVEN_JIT_METAMOD_VARIANT STREQUAL "metamod-svencoop")
             "Initialize the metamod-svencoop submodules before configuring.")
     endif()
     target_sources(sven_jit PRIVATE
-        src/integration/asext_engine_bridge.cpp)
+        src/integration/asext_engine_bridge.cpp
+        src/integration/module_scan.cpp)
 elseif(SVEN_JIT_METAMOD_VARIANT STREQUAL "metamod-p")
     target_sources(sven_jit PRIVATE
         src/integration/game_engine_bridge.cpp
